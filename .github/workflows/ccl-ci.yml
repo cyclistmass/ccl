@@ -168,6 +168,13 @@ jobs:
           TR = os.environ.get("FN_TRACE", "").upper()
           OUT = os.environ["FN_OUT"]
           NIL, TRACED = 0x13001, ("SUBTYPEP", "NX-FORM-TYPEP", "NX-DECLARED-TYPE", "NX1-1D-VREF")
+          # Logged only inside a call to NX-FORM-TYPEP.
+          DEEP = ("SPECIFIER-TYPE", "VALUES-SPECIFIER-TYPE", "VALUES-SPECIFIER-TYPE-INTERNAL",
+                  "HASH-TYPE-SPECIFIER", "CSUBTYPEP", "CTYPEP", "%TYPEP", "%%TYPEP",
+                  "SPECIALIZE-ARRAY-TYPE", "EQUAL")
+          KERNEL = ("gc_like_from_xp", "handle_alloc_trap", "handle_exception", "interrupt_handler",
+                    "suspend_resume_handler")
+          gdb.execute("set breakpoint pending off")
           SYMBOL_HEADER, STRING, FUNCTION = 0x73A, 0xBF, 0x2A
           gdb.execute("set pagination off")
           gdb.execute("set confirm off")
@@ -191,6 +198,17 @@ jobs:
                   if f[1].startswith("r") and 0x10000 <= lo < 0x20000000:
                       out.append((lo, min(hi, 0x20000000)))
               return out
+
+          def fixed(a):
+              # True for an address in a mapping of the image file.  Code there
+              # was loaded with the image; a breakpoint in newer code could be
+              # copied by the GC.
+              for line in open("/proc/%d/maps" % inf.pid):
+                  f = line.split()
+                  lo, hi = (int(x, 16) for x in f[0].split("-"))
+                  if lo <= a < hi:
+                      return len(f) > 5 and f[5].endswith(".image")
+              return False
 
           def find_all(pat):
               hits = []
@@ -264,7 +282,12 @@ jobs:
                           return str(text(u32(p - 2)))
                       if sub == 0x82:
                           c = u32(p - 2)
-                          return "#<%s %#x>" % (render(u32(c + 3) if c & 7 == 1 else c, 1), p)
+                          name = render(u32(c + 3) if c & 7 == 1 else c, 1)
+                          if not name.endswith("CTYPE") or depth < 3:
+                              return "#<%s %#x>" % (name, p)
+                          # A ctype: its own slots, after the class and the enumerable flag.
+                          return "#<%s %#x: %s>" % (name, p, " | ".join(
+                              render(u32(p - 2 + 4 * i), depth - 2) for i in range(3, min(h >> 8, 10))))
                       return "#<subtag %#x len %d %#x>" % (sub, h >> 8, p)
                   return "#<raw %#x>" % p
               except gdb.error:
@@ -274,23 +297,30 @@ jobs:
               def stop(self):
                   return symbol_name(reg("ebx")) in (T, TR)
 
-          # The trace.  Entry records a call; Ret prints it with its first
-          # value when the call returns to the address it was called from.
+          # The trace.  Entry prints a call; Ret prints its first value when
+          # the call returns to the address it was called from.  The indent
+          # is the depth of traced calls.
           pending, returns, lines = [], {}, [0]
 
+          def in_typep():
+              return any(x[2] == "NX-FORM-TYPEP" for x in pending)
+
           class Entry(gdb.Breakpoint):
-              def __init__(self, addr, name):
+              def __init__(self, addr, name, deep):
                   super().__init__("*%#x" % addr)
-                  self.name = name
+                  self.name, self.deep = name, deep
 
               def stop(self):
+                  if self.deep and not in_typep():
+                      return False
                   try:
                       sp, n = reg("esp"), reg("edx") >> 2
                       a = [u32(sp + 4 * (n - 2 - i)) for i in range(min(n, 6) - 2)]
                       a += [reg("esi"), reg("ebx")][2 - min(n, 2):]
-                      pending.append((u32(sp), sp, self.name, " ".join(render(x) for x in a)))
+                      LOG.write("%s> %s %s\n" % ("  " * len(pending), self.name, " ".join(render(x) for x in a)))
+                      pending.append((u32(sp), sp, self.name))
                   except gdb.error:
-                      pass
+                      return False
                   return True
 
           class Ret(gdb.Breakpoint):
@@ -298,19 +328,29 @@ jobs:
                   try:
                       sp, pc, v = reg("esp"), reg("eip"), None
                       while pending and pending[-1][1] < sp:
-                          ra, _, name, a = pending.pop()
+                          ra, _, name = pending.pop()
                           if ra == pc and v is None:
                               v = render(reg("ebx"))
-                          LOG.write("%s %s -> %s\n" % (name, a, v if ra == pc else "(no return seen)"))
+                          LOG.write("%s< %s -> %s\n" % ("  " * len(pending), name,
+                                                        v if ra == pc else "(no return seen)"))
                           lines[0] += 1
                   except gdb.error:
                       pass
                   return False
 
+          class Kernel(gdb.Breakpoint):
+              # A C function of the lisp kernel: a GC, an allocation trap, a signal.
+              def stop(self):
+                  if in_typep():
+                      LOG.write("%sKERNEL %s thread %d\n" % ("  " * len(pending), self.location,
+                                                           gdb.selected_thread().num))
+                  return False
+
           note = "no result"
           try:
               fns = functions_named("LFUN-NAME")
-              traced = [(n, f) for n in TRACED for f in functions_named(n)] if TR else []
+              traced = [(n, f, d) for names, d in ((TRACED, False), (DEEP, True))
+                        for n in names for f in functions_named(n) if fixed(f)] if TR else []
               if not fns:
                   note = "NOT CAPTURED: no function named LFUN-NAME"
               else:
@@ -320,8 +360,14 @@ jobs:
                   if TR and inf.pid and reg("eip") in fns and symbol_name(reg("ebx")) == TR:
                       # PREV is compiled: trace from here to the stop for TEST.
                       LOG = open(os.path.join(OUT, "trace.txt"), "w")
-                      LOG.write("traced: %s\n" % " ".join("%s=%#x" % x for x in traced))
-                      entries = [Entry(f, n) for n, f in traced]
+                      LOG.write("traced: %s\n" % " ".join("%s=%#x" % x[:2] for x in traced))
+                      entries = [Entry(f, n, d) for n, f, d in traced]
+                      for k in KERNEL:
+                          try:
+                              entries.append(Kernel(k))
+                          except gdb.error:
+                              pass
+                      LOG.write("kernel: %s\n" % " ".join(b.location for b in entries if isinstance(b, Kernel)))
                       while lines[0] < 50000:
                           gdb.execute("continue")
                           if not inf.pid or reg("eip") in fns:
@@ -329,10 +375,11 @@ jobs:
                           if not pending:
                               continue
                           ra = pending[-1][0]
-                          if not 0x10000000 <= ra < 0x14000000:
+                          if not fixed(ra):
                               # A caller the GC can move: no breakpoint there.
-                              LOG.write("%s %s -> (caller %#x not static)\n" % (pending[-1][2], pending[-1][3], ra))
                               pending.pop()
+                              LOG.write("%s  (caller %#x is not static: return not traced)\n"
+                                        % ("  " * len(pending), ra))
                           elif ra not in returns:
                               returns[ra] = Ret("*%#x" % ra)
                       for b in entries + list(returns.values()):
