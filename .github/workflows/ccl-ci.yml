@@ -138,7 +138,13 @@ jobs:
           # image:RUN:ARTIFACT -- run the suite on the kernel and image that
           # an earlier run saved, in place of the pair built here.
           for t in $SUITE; do case $t in image:?*) spec=${t#image:} ;; esac; done
-          gh run download "${spec%%:*}" --repo "$GITHUB_REPOSITORY" -n "${spec#*:}" -D reuse
+          # Many cells at once can hit the artifact egress limit (HTTP 503).
+          for n in 1 2 3 4 5 6; do
+            gh run download "${spec%%:*}" --repo "$GITHUB_REPOSITORY" -n "${spec#*:}" -D reuse && break
+            rm -rf reuse
+            echo "IMG-REUSE download try $n failed" | tee -a summary.txt
+            sleep $(( n * 20 + RANDOM % 20 ))
+          done
           cp reuse/$K reuse/$K.image ccl/
           chmod +x ccl/$K
           echo "IMG-REUSED $(cd ccl && md5sum $K $K.image | cut -c1-8 | tr '\n' ' ') from $spec" | tee -a summary.txt
