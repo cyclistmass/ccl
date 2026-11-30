@@ -20,7 +20,7 @@ on:
         description: 'ccl-tests as OWNER/REPO@REF'
         default: 'Clozure/ccl-tests@master'
       suite:
-        description: 'run the ccl-tests suite: yes, no, or core:TEST to gcore the lisp when TEST fails'
+        description: 'no, yes, or tokens: core:TEST (gcore when TEST fails) fn:TEST (save its compiled function) image:RUN:ARTIFACT (reuse a saved kernel and image)'
         default: 'yes'
       repro:
         description: 'reproducer path inside the tests checkout (empty = none)'
@@ -45,6 +45,7 @@ run-name: ccl-ci ${{ inputs.tag }}
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   plan:
@@ -128,42 +129,191 @@ jobs:
           # KI-287: positive proof that the tree built, for the Reproducer
           # guard.  Absence covers a Build that FAILED and one that never ran.
           : > ../built.ok
+      - name: Reuse image
+        if: contains(inputs.suite, 'image:')
+        env:
+          SUITE: ${{ inputs.suite }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # image:RUN:ARTIFACT -- run the suite on the kernel and image that
+          # an earlier run saved, in place of the pair built here.
+          for t in $SUITE; do case $t in image:?*) spec=${t#image:} ;; esac; done
+          gh run download "${spec%%:*}" --repo "$GITHUB_REPOSITORY" -n "${spec#*:}" -D reuse
+          cp reuse/$K reuse/$K.image ccl/
+          chmod +x ccl/$K
+          echo "IMG-REUSED $(cd ccl && md5sum $K $K.image | cut -c1-8 | tr '\n' ' ') from $spec" | tee -a summary.txt
       - name: Suite
         if: inputs.suite != 'no'
         env:
           SUITE: ${{ inputs.suite }}
         run: |
+          CORE_T=; FN_T=
+          for t in $SUITE; do case $t in core:?*) CORE_T=${t#core:} ;; fn:?*) FN_T=${t#fn:} ;; esac; done
+          if [ -n "$CORE_T$FN_T" ]; then
+            command -v gdb > /dev/null || { sudo apt-get update -q > /dev/null; sudo apt-get install -y -q gdb > /dev/null; }
+            mkdir -p core
+          fi
+          cat > fn.py <<'PY'
+          # gdb script for fn:TEST on a 32-bit x86 lisp.  RT calls
+          # (ccl::lfun-name FN NAME) on each test function it has just compiled.
+          # Stop at that call for TEST, save the function and a core, detach.
+          import gdb, os, struct
+          T = os.environ["FN_TEST"].upper()
+          OUT = os.environ["FN_OUT"]
+          SYMBOL_HEADER, STRING, FUNCTION = 0x73A, 0xBF, 0x2A
+          gdb.execute("set pagination off")
+          gdb.execute("set confirm off")
+          gdb.execute("handle all nostop noprint pass")
+          inf = gdb.selected_inferior()
+
+          def u32(a):
+              return struct.unpack("<I", inf.read_memory(a, 4).tobytes())[0]
+
+          def utf32(s):
+              return b"".join(struct.pack("<I", ord(c)) for c in s)
+
+          def reg(name):
+              return int(gdb.parse_and_eval("$" + name)) & 0xFFFFFFFF
+
+          def ranges():
+              out = []
+              for line in open("/proc/%d/maps" % inf.pid):
+                  f = line.split()
+                  lo, hi = (int(x, 16) for x in f[0].split("-"))
+                  if f[1].startswith("r") and 0x10000 <= lo < 0x20000000:
+                      out.append((lo, min(hi, 0x20000000)))
+              return out
+
+          def find_all(pat):
+              hits = []
+              for lo, hi in ranges():
+                  a = lo
+                  while a < hi:
+                      try:
+                          r = inf.search_memory(a, hi - a, pat)
+                      except gdb.error:
+                          break
+                      if r is None:
+                          break
+                      r = int(r)
+                      if r % 4 == 0:
+                          hits.append(r)
+                      a = r + 1
+              return hits
+
+          def functions_named(name):
+              out = set()
+              pat = struct.pack("<I", (len(name) << 8) | STRING) + utf32(name)
+              for s in find_all(pat):
+                  for at in find_all(struct.pack("<I", s + 6)):
+                      try:
+                          if u32(at - 4) != SYMBOL_HEADER:
+                              continue
+                          f = u32(at + 8)
+                          if f & 7 == 6 and u32(f - 6) & 0xFF == FUNCTION:
+                              out.add(f)
+                      except gdb.error:
+                          pass
+              return sorted(out)
+
+          THDR, TPAT = (len(T) << 8) | STRING, utf32(T)
+
+          class Named(gdb.Breakpoint):
+              def stop(self):
+                  try:
+                      z = reg("ebx")
+                      if z & 7 != 6 or u32(z - 6) != SYMBOL_HEADER:
+                          return False
+                      p = u32(z - 2)
+                      if p & 7 != 6 or u32(p - 6) != THDR:
+                          return False
+                      return inf.read_memory(p - 2, 4 * len(T)).tobytes() == TPAT
+                  except gdb.error:
+                      return False
+
+          note = "no result"
+          try:
+              fns = functions_named("LFUN-NAME")
+              if not fns:
+                  note = "NOT CAPTURED: no function named LFUN-NAME"
+              else:
+                  for f in fns:
+                      Named("*%#x" % f)
+                  gdb.execute("continue")
+                  if not inf.pid or reg("eip") not in fns:
+                      note = "NOT CAPTURED: the lisp ended or stopped elsewhere"
+                  else:
+                      fn = reg("esi")
+                      h = u32(fn - 6)
+                      if fn & 7 != 6 or h & 0xFF != FUNCTION:
+                          note = "NOT CAPTURED: arg_y %#x is not a function" % fn
+                      else:
+                          gdb.execute("dump binary memory %s/fn.bin %#x %#x"
+                                      % (OUT, fn - 6, fn - 2 + 4 * (h >> 8)))
+                          gdb.execute("gcore %s/core.fn" % OUT)
+                          note = "captured fn=%#x header=%#x lfun-name=%s" % (
+                              fn, h, ",".join("%#x" % f for f in fns))
+          except gdb.error as e:
+              note = "NOT CAPTURED: gdb error: %s" % e
+          finally:
+              open(os.path.join(OUT, "fn.txt"), "w").write(note + "\n")
+              try:
+                  gdb.execute("delete")
+                  if inf.pid:
+                      gdb.execute("detach")
+              except gdb.error:
+                  pass
+          PY
           cd ccl-tests
           echo "TESTS HEAD $(git rev-parse --short=8 HEAD)" | tee -a ../summary.txt
           s=$(date +%s)
           timeout -k 60 3600 make CCL=../ccl/$K > ../suite.log 2>&1 &
           mp=$!
-          case "$SUITE" in core:?*)
+          if [ -n "$FN_T" ]; then
+            pid=
+            for i in $(seq 1 600); do pid=$(pgrep -n -x "$K") && break; sleep 0.1; done
+            c=$(date +%s)
+            sudo env FN_TEST="$FN_T" FN_OUT="$PWD/../core" timeout -k 30 3000 \
+              gdb -q -batch -p "$pid" -x ../fn.py > ../core/gdb.log 2>&1 || true
+            sudo chown -R "$(id -u)" ../core
+            echo "FN $FN_T $(cat ../core/fn.txt 2> /dev/null || echo 'NOT CAPTURED: gdb wrote no note') secs=$(( $(date +%s) - c ))" | tee -a ../summary.txt
+          fi
+          if [ -n "$CORE_T" ]; then
             # Take one core of the lisp from outside the moment TEST fails.
             # The suite runs for minutes after that, so the process is live.
-            T=${SUITE#core:}
-            command -v gdb > /dev/null || sudo apt-get install -y -q gdb > /dev/null
-            mkdir -p ../core
             while kill -0 $mp 2> /dev/null; do
-              if grep -a -q "Test CL-TEST::$T failed" ../suite.log; then
+              if grep -a -q "Test CL-TEST::$CORE_T failed" ../suite.log; then
                 pid=$(pgrep -n -x "$K") || true
                 c=$(date +%s)
                 if [ -n "$pid" ] && sudo gcore -o ../core/core "$pid" > ../core/gcore.log 2>&1; then
                   sudo chown -R "$(id -u)" ../core
                   gzip -1 ../core/core.$pid
                   cp ../ccl/$K ../ccl/$K.image ../core/
-                  echo "CORE $T pid=$pid secs=$(( $(date +%s) - c )) after=$(( c - s )) gz=$(du -m ../core/core.$pid.gz | cut -f1)MB" | tee -a ../summary.txt
+                  echo "CORE $CORE_T pid=$pid secs=$(( $(date +%s) - c )) after=$(( c - s )) gz=$(du -m ../core/core.$pid.gz | cut -f1)MB" | tee -a ../summary.txt
                 else
-                  echo "CORE $T FAILED pid=${pid:-none}: $(tail -2 ../core/gcore.log 2> /dev/null | tr '\n' ' ')" | tee -a ../summary.txt
+                  echo "CORE $CORE_T FAILED pid=${pid:-none}: $(tail -2 ../core/gcore.log 2> /dev/null | tr '\n' ' ')" | tee -a ../summary.txt
                 fi
                 break
               fi
               sleep 1
             done
-            grep -q "^CORE " ../summary.txt || echo "CORE $T none: the test did not fail" | tee -a ../summary.txt
-          esac
+            grep -q "^CORE " ../summary.txt || echo "CORE $CORE_T none: the test did not fail" | tee -a ../summary.txt
+          fi
           rc=0; wait $mp || rc=$?
           echo "SUITE rc=$rc secs=$(( $(date +%s) - s ))" | tee -a ../summary.txt
+          if [ -n "$FN_T" ]; then
+            v=passed; grep -a -q "Test CL-TEST::$FN_T failed" ../suite.log && v=FAILED
+            echo "VERDICT $FN_T $v" | tee -a ../summary.txt
+            if [ -f ../core/core.fn ]; then
+              # Keep the big core for a failing cell and for one reference cell.
+              if [ $v = FAILED ] || [ "${TREE%01}" != "$TREE" ]; then
+                gzip -1 ../core/core.fn
+                cp ../ccl/$K ../ccl/$K.image ../core/
+              else
+                rm ../core/core.fn
+              fi
+            fi
+          fi
           grep -a -E 'tests? (succeeded|failed)|out of|of [0-9]+ tests' ../suite.log | tail -3 | tee -a ../summary.txt
           grep -a -A3 'tests failed' ../suite.log | grep -a -o -E 'CCL\.[A-Z0-9.#-]+' | sort -u | sed 's/^/FAILING /' | tee -a ../summary.txt
           exit $rc
@@ -243,7 +393,7 @@ jobs:
             repro/
           retention-days: 14
       - uses: actions/upload-artifact@v4
-        if: always() && startsWith(inputs.suite, 'core:')
+        if: always() && (contains(inputs.suite, 'core:') || contains(inputs.suite, 'fn:'))
         with:
           name: core-${{ matrix.arch }}-${{ matrix.name }}
           path: core/
