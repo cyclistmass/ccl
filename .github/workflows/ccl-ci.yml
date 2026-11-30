@@ -20,7 +20,7 @@ on:
         description: 'ccl-tests as OWNER/REPO@REF'
         default: 'Clozure/ccl-tests@master'
       suite:
-        description: 'run the ccl-tests suite (yes/no)'
+        description: 'run the ccl-tests suite: yes, no, or core:TEST to gcore the lisp when TEST fails'
         default: 'yes'
       repro:
         description: 'reproducer path inside the tests checkout (empty = none)'
@@ -129,12 +129,40 @@ jobs:
           # guard.  Absence covers a Build that FAILED and one that never ran.
           : > ../built.ok
       - name: Suite
-        if: inputs.suite == 'yes'
+        if: inputs.suite != 'no'
+        env:
+          SUITE: ${{ inputs.suite }}
         run: |
           cd ccl-tests
           echo "TESTS HEAD $(git rev-parse --short=8 HEAD)" | tee -a ../summary.txt
           s=$(date +%s)
-          rc=0; timeout -k 60 3600 make CCL=../ccl/$K > ../suite.log 2>&1 || rc=$?
+          timeout -k 60 3600 make CCL=../ccl/$K > ../suite.log 2>&1 &
+          mp=$!
+          case "$SUITE" in core:?*)
+            # Take one core of the lisp from outside the moment TEST fails.
+            # The suite runs for minutes after that, so the process is live.
+            T=${SUITE#core:}
+            command -v gdb > /dev/null || sudo apt-get install -y -q gdb > /dev/null
+            mkdir -p ../core
+            while kill -0 $mp 2> /dev/null; do
+              if grep -a -q "Test CL-TEST::$T failed" ../suite.log; then
+                pid=$(pgrep -n -x "$K") || true
+                c=$(date +%s)
+                if [ -n "$pid" ] && sudo gcore -o ../core/core "$pid" > ../core/gcore.log 2>&1; then
+                  sudo chown -R "$(id -u)" ../core
+                  gzip -1 ../core/core.$pid
+                  cp ../ccl/$K ../ccl/$K.image ../core/
+                  echo "CORE $T pid=$pid secs=$(( $(date +%s) - c )) after=$(( c - s )) gz=$(du -m ../core/core.$pid.gz | cut -f1)MB" | tee -a ../summary.txt
+                else
+                  echo "CORE $T FAILED pid=${pid:-none}: $(tail -2 ../core/gcore.log 2> /dev/null | tr '\n' ' ')" | tee -a ../summary.txt
+                fi
+                break
+              fi
+              sleep 1
+            done
+            grep -q "^CORE " ../summary.txt || echo "CORE $T none: the test did not fail" | tee -a ../summary.txt
+          esac
+          rc=0; wait $mp || rc=$?
           echo "SUITE rc=$rc secs=$(( $(date +%s) - s ))" | tee -a ../summary.txt
           grep -a -E 'tests? (succeeded|failed)|out of|of [0-9]+ tests' ../suite.log | tail -3 | tee -a ../summary.txt
           grep -a -A3 'tests failed' ../suite.log | grep -a -o -E 'CCL\.[A-Z0-9.#-]+' | sort -u | sed 's/^/FAILING /' | tee -a ../summary.txt
@@ -213,4 +241,11 @@ jobs:
             rebuild.log
             suite.log
             repro/
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: always() && startsWith(inputs.suite, 'core:')
+        with:
+          name: core-${{ matrix.arch }}-${{ matrix.name }}
+          path: core/
+          if-no-files-found: ignore
           retention-days: 14
